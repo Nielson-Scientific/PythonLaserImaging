@@ -1,6 +1,7 @@
 """Run from the project root: python -m tests.move_xyz_and_read.
 
-Uses the current stage origin without homing. All distances are micrometres.
+Centers the scan on the stage's current position without homing.
+All distances are micrometres.
 """
 from decimal import Decimal
 from datetime import datetime
@@ -10,18 +11,15 @@ from laser_hardware import AD3Config, DigilentAD3, ThorlabsStage
 from ParameterParsing import measurement_array_to_json
 
 
-# Input parameters: breadth is the distance from start, not the endpoint.
-X_STEP_SIZE_UM = 100
-X_MEASUREMENT_BREADTH_UM = 100
-X_MEASUREMENT_START_UM = 500
+# Input parameters: breadth is the full width of the scan along each axis.
+X_STEP_SIZE_UM = 1
+X_MEASUREMENT_BREADTH_UM = 20
 
-Y_STEP_SIZE_UM = 100
-Y_MEASUREMENT_BREADTH_UM = 100
-Y_MEASUREMENT_START_UM = 500
+Y_STEP_SIZE_UM = 1
+Y_MEASUREMENT_BREADTH_UM = 20
 
-Z_STEP_SIZE_UM = 2
-Z_MEASUREMENT_BREADTH_UM = 500
-Z_MEASUREMENT_START_UM = 2500
+Z_STEP_SIZE_UM = 1
+Z_MEASUREMENT_BREADTH_UM = 10
 
 ADC_CHANNEL = 1  # Zero-based: physical Scope 2, matching move_axis_and_read.py.
 
@@ -33,32 +31,37 @@ INTENSITY_BIT_DEPTH = 8
 JSON_MEASUREMENT_RANGE_V = (0.0, 1.0)
 
 
-def axis_positions(start_um, breadth_um, step_size_um):
-    """Include the endpoint only when it lies on a full step."""
-    start, breadth, step = (Decimal(str(value))
-                            for value in (start_um, breadth_um, step_size_um))
-    if not all(value.is_finite() for value in (start, breadth, step)):
+def axis_positions(start_um, breadth_um, step_size_um, *, center_um=None):
+    """Fit full steps within the breadth, centered when start_um is None."""
+    anchor_um = center_um if start_um is None else start_um
+    anchor, breadth, step = (Decimal(str(value))
+                             for value in (anchor_um, breadth_um, step_size_um))
+    if not all(value.is_finite() for value in (anchor, breadth, step)):
         raise ValueError('Scan parameters must be finite')
     if step <= 0 or breadth < 0:
         raise ValueError('Step size must be positive and breadth must be nonnegative')
-    return [float(start + index * step) for index in range(int(breadth // step) + 1)]
+    intervals = int(breadth // step)
+    start = anchor - intervals * step / 2 if start_um is None else anchor
+    return [float(start + index * step) for index in range(intervals + 1)]
 
 
 def scan_xyz(stage, adc, *,
-             x_start_um=X_MEASUREMENT_START_UM, x_breadth_um=X_MEASUREMENT_BREADTH_UM,
+             x_start_um=None, x_breadth_um=X_MEASUREMENT_BREADTH_UM,
              x_step_um=X_STEP_SIZE_UM,
-             y_start_um=Y_MEASUREMENT_START_UM, y_breadth_um=Y_MEASUREMENT_BREADTH_UM,
+             y_start_um=None, y_breadth_um=Y_MEASUREMENT_BREADTH_UM,
              y_step_um=Y_STEP_SIZE_UM,
-             z_start_um=Z_MEASUREMENT_START_UM, z_breadth_um=Z_MEASUREMENT_BREADTH_UM,
+             z_start_um=None, z_breadth_um=Z_MEASUREMENT_BREADTH_UM,
              z_step_um=Z_STEP_SIZE_UM):
     """Return [((x_um, y_um, z_um), voltage_v), ...], with Z varying fastest.
 
-    Each measurement follows a completed blocking move. Z returns to its start
-    for each new X/Y pair. The stage remains at the final coordinate afterward.
+    Axes without an explicit start are centered on the stage's initial position.
+    Each measurement follows a completed blocking move. Z returns to the first
+    scan coordinate for each new X/Y pair. The stage stays at the last point.
     """
-    xs = axis_positions(x_start_um, x_breadth_um, x_step_um)
-    ys = axis_positions(y_start_um, y_breadth_um, y_step_um)
-    zs = axis_positions(z_start_um, z_breadth_um, z_step_um)
+    center = stage.position() if None in (x_start_um, y_start_um, z_start_um) else {}
+    xs = axis_positions(x_start_um, x_breadth_um, x_step_um, center_um=center.get('x'))
+    ys = axis_positions(y_start_um, y_breadth_um, y_step_um, center_um=center.get('y'))
+    zs = axis_positions(z_start_um, z_breadth_um, z_step_um, center_um=center.get('z'))
     # Validate the full scan before moving any axis.
     for name, positions in (('x', xs), ('y', ys), ('z', zs)):
         for position in positions:
