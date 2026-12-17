@@ -1,10 +1,13 @@
 """Run from the project root: python -m tests.move_xyz_and_read.
 
-Centers the scan on the stage's current position without homing.
-All distances are micrometres.
+Centers the scan on the stage's current position and returns there on completion.
+All distances are micrometres. Raw readings are written to CSV during the scan.
 """
-from decimal import Decimal
+import csv
+import sys
 from datetime import datetime
+from decimal import Decimal
+from math import isfinite
 from pathlib import Path
 
 from laser_hardware import AD3Config, DigilentAD3, ThorlabsStage
@@ -26,8 +29,8 @@ ADC_CHANNEL = 1  # Zero-based: physical Scope 2, matching move_axis_and_read.py.
 OUTPUT_DIRECTORY = Path(__file__).resolve().parents[1] / 'scan_results'
 SAMPLE_NAME = 'xyz_scan'
 INTENSITY_BIT_DEPTH = 8
-# Map the detector signal (0 to 1 V) to JSON intensity counts (0 to 255).
-# Adjust this range to your signal when a different intensity scale is desired.
+# Map this voltage range to JSON intensity counts; values beyond it saturate.
+# The CSV and plot use the original voltages.
 JSON_MEASUREMENT_RANGE_V = (0.0, 1.0)
 
 
@@ -51,21 +54,32 @@ def scan_xyz(stage, adc, *,
              y_start_um=None, y_breadth_um=Y_MEASUREMENT_BREADTH_UM,
              y_step_um=Y_STEP_SIZE_UM,
              z_start_um=None, z_breadth_um=Z_MEASUREMENT_BREADTH_UM,
-             z_step_um=Z_STEP_SIZE_UM):
+             z_step_um=Z_STEP_SIZE_UM,
+             raw_csv=None):
     """Return [((x_um, y_um, z_um), voltage_v), ...], with Z varying fastest.
 
     Axes without an explicit start are centered on the stage's initial position.
     Each measurement follows a completed blocking move. Z returns to the first
-    scan coordinate for each new X/Y pair. The stage stays at the last point.
+    scan coordinate for each new X/Y pair. After the last successful reading,
+    the stage returns to its initial position.
+    If supplied, raw_csv is a writable text stream opened with newline=''.
     """
-    center = stage.position() if None in (x_start_um, y_start_um, z_start_um) else {}
-    xs = axis_positions(x_start_um, x_breadth_um, x_step_um, center_um=center.get('x'))
-    ys = axis_positions(y_start_um, y_breadth_um, y_step_um, center_um=center.get('y'))
-    zs = axis_positions(z_start_um, z_breadth_um, z_step_um, center_um=center.get('z'))
-    # Validate the full scan before moving any axis.
+    initial_position = stage.position()
+    xs = axis_positions(x_start_um, x_breadth_um, x_step_um, center_um=initial_position['x'])
+    ys = axis_positions(y_start_um, y_breadth_um, y_step_um, center_um=initial_position['y'])
+    zs = axis_positions(z_start_um, z_breadth_um, z_step_um, center_um=initial_position['z'])
+    # Validate the scan and return targets before moving any axis.
     for name, positions in (('x', xs), ('y', ys), ('z', zs)):
+        axis = stage.axes[name]
+        axis.validate_target(initial_position[name])
         for position in positions:
-            stage.axes[name].validate_target(position)
+            axis.validate_target(position)
+
+    writer = None
+    if raw_csv is not None:
+        writer = csv.writer(raw_csv)
+        writer.writerow(('x_um', 'y_um', 'z_um', 'voltage_v'))
+        raw_csv.flush()
 
     measurements = []
     for x in xs:
@@ -75,23 +89,44 @@ def scan_xyz(stage, adc, *,
             for z in zs:
                 stage.stage_move_absolute(z=z)
                 measurement = adc.measure()
+                if writer is not None:
+                    writer.writerow((x, y, z, measurement))
+                    raw_csv.flush()
                 measurements.append(((x, y, z), measurement))
                 print(f'X={x:g}, Y={y:g}, Z={z:g} um, ADC={measurement:.6f} V')
+
+    try:
+        stage.stage_move_absolute(**initial_position)
+    except Exception as exc:
+        raise RuntimeError(f'Acquired all {len(measurements)} measurements, but the stage '
+                           f'could not return to its initial position {initial_position} um') from exc
     return measurements
 
 
-def save_measurements(measurements, output_directory=OUTPUT_DIRECTORY):
-    """Save a timestamped version-2 JSON file and return its absolute path."""
+def save_measurements(measurements, output_directory=OUTPUT_DIRECTORY, *, scan_time=None):
+    """Save version-2 JSON intensities on the configured voltage scale."""
+    low, high = JSON_MEASUREMENT_RANGE_V
+    export_points = []
+    clipped = 0
+    for coordinates, voltage in measurements:
+        if isfinite(voltage) and not low <= voltage <= high:
+            clipped += 1
+            voltage = min(max(voltage, low), high)
+        export_points.append((coordinates, voltage))
     exporter = measurement_array_to_json(
-        measurements, sample_name=SAMPLE_NAME,
+        export_points, sample_name=SAMPLE_NAME,
         intensity_bit_depth=INTENSITY_BIT_DEPTH,
         measurement_range=JSON_MEASUREMENT_RANGE_V,
         step_um=(X_STEP_SIZE_UM, Y_STEP_SIZE_UM, Z_STEP_SIZE_UM))
     directory = Path(output_directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    filename = f'xyz_scan_{datetime.now():%Y%m%d_%H%M%S_%f}.json'
+    scan_time = datetime.now() if scan_time is None else scan_time
+    filename = f'xyz_scan_{scan_time:%Y%m%d_%H%M%S_%f}.json'
     path = exporter.write(directory / filename)
-    print(f'Saved measurements to: {path}')
+    print(f'Saved JSON intensities to: {path}')
+    if clipped:
+        print(f'JSON intensity clipped for {clipped} readings outside '
+              f'{low:g} to {high:g} V.')
     return path
 
 
@@ -154,12 +189,24 @@ def plot_measurements(measurements):
 
 
 def main():
+    scan_time = datetime.now()
+    OUTPUT_DIRECTORY.mkdir(parents=True, exist_ok=True)
+    csv_path = OUTPUT_DIRECTORY / f'xyz_scan_{scan_time:%Y%m%d_%H%M%S_%f}.csv'
+    with csv_path.open('x', encoding='utf-8', newline='') as raw_csv:
+        print(f'Writing raw readings to: {csv_path}', flush=True)
+        try:
+            with ThorlabsStage() as stage, DigilentAD3(AD3Config(channel=ADC_CHANNEL)) as adc:
+                measurements = scan_xyz(stage, adc, raw_csv=raw_csv)
+        except (Exception, KeyboardInterrupt):
+            print(f'Check this CSV for readings saved before the failure: {csv_path}',
+                  file=sys.stderr, flush=True)
+            raise
+    print(f'Collected {len(measurements)} measurements (coordinates_um, voltage_v).')
+    print(f'Raw readings saved to: {csv_path}', flush=True)
+    save_measurements(measurements, OUTPUT_DIRECTORY, scan_time=scan_time)
+
     import matplotlib.pyplot as plt
 
-    with ThorlabsStage() as stage, DigilentAD3(AD3Config(channel=ADC_CHANNEL)) as adc:
-        measurements = scan_xyz(stage, adc)
-    print(f'Collected {len(measurements)} measurements (coordinates_um, voltage_v).')
-    save_measurements(measurements)
     fig, slider = plot_measurements(measurements)
     plt.show()
     return measurements
