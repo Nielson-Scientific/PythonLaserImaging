@@ -16,13 +16,13 @@ from ParameterParsing import measurement_array_to_json
 
 # Input parameters: breadth is the full width of the scan along each axis.
 X_STEP_SIZE_UM = 1
-X_MEASUREMENT_BREADTH_UM = 20
+X_MEASUREMENT_BREADTH_UM = 200
 
 Y_STEP_SIZE_UM = 1
-Y_MEASUREMENT_BREADTH_UM = 20
+Y_MEASUREMENT_BREADTH_UM = 200
 
 Z_STEP_SIZE_UM = 1
-Z_MEASUREMENT_BREADTH_UM = 10
+Z_MEASUREMENT_BREADTH_UM = 200
 
 ADC_CHANNEL = 1  # Zero-based: physical Scope 2, matching move_axis_and_read.py.
 
